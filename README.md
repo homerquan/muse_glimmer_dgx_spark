@@ -80,6 +80,18 @@ MAX_MODEL_LEN=32768 ./muse_glimmer.sh start
 Published request sampling is `temperature=1.0`, `top_p=0.95`, and `top_k=64`.
 Do not use greedy decoding for this reasoning model.
 
+## Troubleshotting
+
+If your DGX spark keeps crashing, using smaller memory limit
+
+```
+GPU_MEMORY_UTILIZATION=0.55 \
+MAX_MODEL_LEN=32768 \
+MAX_NUM_SEQS=1 \
+MAX_IMAGES=1 \
+./muse_glimmer.sh start
+```
+
 ## Compatibility layer
 
 The launcher builds a narrow compatibility layer over the official image; it
