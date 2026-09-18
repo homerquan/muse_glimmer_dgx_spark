@@ -24,8 +24,14 @@ HF_CACHE_DIR="${HF_CACHE_DIR:-$HOME/.cache/huggingface}"
 # The model supports 131072 tokens. A smaller value can be supplied for a
 # lighter KV-cache footprint, for example MAX_MODEL_LEN=32768 ./start.sh.
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.60}"
+# The verified recipe uses bf16 KV (no override). nvfp4 KV is unsupported on
+# GB10 (SM121): gated to SM100 in FlashInfer. TurboQuant also rejects sliding
+# window, so it needs KV_CACHE_DTYPE_SKIP_LAYERS=sliding_window.
+# Use KV_CACHE_DTYPE=auto (omit flag), fp8, fp8_e4m3, turboquant_4bit_nc, etc.
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
+KV_CACHE_DTYPE_SKIP_LAYERS="${KV_CACHE_DTYPE_SKIP_LAYERS:-}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
 MAX_IMAGES="${MAX_IMAGES:-4}"
 if [[ -z "${SPECULATIVE_CONFIG:-}" ]]; then
     SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"num_speculative_tokens\":15}"
@@ -103,6 +109,27 @@ start_container() {
         --publish "${HOST_PORT}:${CONTAINER_PORT}"
     )
 
+    # Only pass --kv-cache-dtype when explicitly set (fp8, turboquant_4bit_nc...).
+    # "auto" (or empty) omits the flag so vLLM uses bf16 KV per the recipe.
+    kv_cache_args=()
+    normalized_kv_dtype="$(echo "${KV_CACHE_DTYPE:-auto}" | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "$normalized_kv_dtype" && "$normalized_kv_dtype" != "auto" ]]; then
+        kv_cache_args=(--kv-cache-dtype "$KV_CACHE_DTYPE")
+    fi
+    if [[ -n "${KV_CACHE_DTYPE_SKIP_LAYERS:-}" ]]; then
+        # Space-separated list, e.g. "sliding_window" or "0 1 23".
+        # shellcheck disable=SC2206
+        kv_cache_args+=(--kv-cache-dtype-skip-layers $KV_CACHE_DTYPE_SKIP_LAYERS)
+    fi
+    # SPECULATIVE_CONFIG=none|off|disabled omits --speculative-config.
+    # Needed because DFlash requires non-causal attention, which TurboQuant
+    # does not support.
+    spec_args=()
+    normalized_spec="$(echo "${SPECULATIVE_CONFIG:-}" | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "$normalized_spec" && "$normalized_spec" != "none" && "$normalized_spec" != "off" && "$normalized_spec" != "disabled" ]]; then
+        spec_args=(--speculative-config "$SPECULATIVE_CONFIG")
+    fi
+
     if [[ -n "${HF_TOKEN:-}" ]]; then
         docker_args+=(--env "HF_TOKEN=$HF_TOKEN")
     fi
@@ -114,6 +141,7 @@ start_container() {
         --port "$CONTAINER_PORT" \
         --tensor-parallel-size 1 \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        "${kv_cache_args[@]}" \
         --max-model-len "$MAX_MODEL_LEN" \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --limit-mm-per-prompt "{\"image\":${MAX_IMAGES}}" \
@@ -121,7 +149,7 @@ start_container() {
         --tool-call-parser muse_glimmer \
         --reasoning-parser muse_glimmer \
         --generation-config auto \
-        --speculative-config "$SPECULATIVE_CONFIG"
+        "${spec_args[@]}"
 
     echo
     echo "Started. Follow download and startup with:"
