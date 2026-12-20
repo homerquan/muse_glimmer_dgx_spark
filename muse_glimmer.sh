@@ -1,33 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Muse Glimmer 30B on NVIDIA DGX Spark / GB10.
-# Defaults follow the verified vLLM recipe for the NVFP4 checkpoint and the
-# model's DFlash speculative decoder.
+# Muse Glimmer 1.5 30B on NVIDIA DGX Spark / GB10.
+# Defaults follow the vLLM recipe for the NVFP4 checkpoint and the model's
+# DFlash-2 speculative decoder:
+#   https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B?variant=nvfp4&hardware=dgx_spark_gb10
+# The muse-glimmer-15 image carries the 1.5 engine support (vLLM PR #75696:
+# quantized embeddings/vision encoder, ij position encoding, video), so no
+# local compatibility patch is applied on top of it any more.
 #
 # Usage:
 #   muse_glimmer.sh start|stop|status
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CONTAINER_NAME="${CONTAINER_NAME:-muse_glimmer_30b}"
-BASE_IMAGE="${BASE_IMAGE:-vllm/vllm-openai:muse-glimmer}"
-IMAGE="${IMAGE:-muse-glimmer-vllm:official-dflash-fix}"
+CONTAINER_NAME="${CONTAINER_NAME:-muse_glimmer_15_30b}"
+BASE_IMAGE="${BASE_IMAGE:-vllm/vllm-openai:muse-glimmer-15}"
+IMAGE="${IMAGE:-muse-glimmer-15-vllm:official}"
 
-MODEL="${MODEL:-Inferact/Muse-Glimmer-30B-NVFP4-W4A4}"
-DRAFT_MODEL="${DRAFT_MODEL:-meta-models/Muse-Glimmer-30B-assistant}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-muse-glimmer-30b}"
+MODEL="${MODEL:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}"
+DRAFT_MODEL="${DRAFT_MODEL:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-muse-glimmer-1.5-30b}"
 
 HOST_PORT="${HOST_PORT:-8000}"
 CONTAINER_PORT="${CONTAINER_PORT:-8000}"
 HF_CACHE_DIR="${HF_CACHE_DIR:-$HOME/.cache/huggingface}"
 
-# The model supports 131072 tokens. A smaller value can be supplied for a
-# lighter KV-cache footprint, for example MAX_MODEL_LEN=32768 ./start.sh.
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
+# The model supports 1048576 tokens (1M). Only the 13 full-attention layers
+# keep a KV cache for the whole context, so the full window fits alongside the
+# weights on GB10. Set MAX_MODEL_LEN=auto to let vLLM fit the context to the
+# memory left after the weights (the vLLM recipe default), or a smaller value
+# such as 131072 for a lighter KV-cache footprint.
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.60}"
-# The verified recipe uses bf16 KV (no override). nvfp4 KV is unsupported on
-# GB10 (SM121): gated to SM100 in FlashInfer. TurboQuant also rejects sliding
-# window, so it needs KV_CACHE_DTYPE_SKIP_LAYERS=sliding_window.
+# The DGX Spark recipe passes no KV override, so vLLM uses the checkpoint's
+# default (bf16 KV). 1.5 also offers a trained 4-bit KV cache
+# (KV_CACHE_DTYPE=nvfp4_swa_fp8, needs flashinfer-cubin); TurboQuant rejects
+# sliding window, so it needs KV_CACHE_DTYPE_SKIP_LAYERS=sliding_window.
 # Use KV_CACHE_DTYPE=auto (omit flag), fp8, fp8_e4m3, turboquant_4bit_nc, etc.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 KV_CACHE_DTYPE_SKIP_LAYERS="${KV_CACHE_DTYPE_SKIP_LAYERS:-}"
@@ -52,14 +60,14 @@ require_docker() {
 build_image() {
     if docker image inspect "$IMAGE" >/dev/null 2>&1 \
         && [[ "${REBUILD_IMAGE:-0}" != "1" ]]; then
-        echo "Using existing Muse Glimmer runtime image: $IMAGE"
+        echo "Using existing Muse Glimmer 1.5 runtime image: $IMAGE"
         echo "Set REBUILD_IMAGE=1 to pull the base image and rebuild it."
         return
     fi
 
-    echo "Pulling verified Muse Glimmer base image: $BASE_IMAGE"
+    echo "Pulling Muse Glimmer 1.5 base image: $BASE_IMAGE"
     docker pull "$BASE_IMAGE"
-    echo "Building local DFlash checkpoint-name compatibility layer: $IMAGE"
+    echo "Snapshotting it as the local runtime image: $IMAGE"
     docker build \
         --build-arg "BASE_IMAGE=$BASE_IMAGE" \
         --tag "$IMAGE" \
@@ -92,7 +100,7 @@ start_container() {
 
     build_image
 
-    echo "Starting Muse Glimmer 30B (NVFP4 + DFlash)..."
+    echo "Starting Muse Glimmer 1.5 30B (NVFP4 + DFlash-2)..."
     echo "Target: $MODEL"
     echo "Drafter: $DRAFT_MODEL"
     echo "API:     http://localhost:${HOST_PORT}/v1"
@@ -122,7 +130,7 @@ start_container() {
         kv_cache_args+=(--kv-cache-dtype-skip-layers $KV_CACHE_DTYPE_SKIP_LAYERS)
     fi
     # SPECULATIVE_CONFIG=none|off|disabled omits --speculative-config.
-    # Needed because DFlash requires non-causal attention, which TurboQuant
+    # Needed because DFlash-2 requires non-causal attention, which TurboQuant
     # does not support.
     spec_args=()
     normalized_spec="$(echo "${SPECULATIVE_CONFIG:-}" | tr '[:upper:]' '[:lower:]')"
@@ -132,6 +140,11 @@ start_container() {
 
     if [[ -n "${HF_TOKEN:-}" ]]; then
         docker_args+=(--env "HF_TOKEN=$HF_TOKEN")
+    fi
+    # Lift vLLM's per-request media decode cap for long/high-resolution
+    # videos (recipe known issue). Unset keeps vLLM's default cap.
+    if [[ -n "${VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES:-}" ]]; then
+        docker_args+=(--env "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=$VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES")
     fi
 
     docker run "${docker_args[@]}" "$IMAGE" \

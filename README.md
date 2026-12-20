@@ -1,8 +1,17 @@
-# Muse Glimmer 30B on DGX Spark
+# Muse Glimmer 1.5 30B on DGX Spark
 
-This launcher follows the verified vLLM DGX Spark recipe. It serves the
-ModelOpt NVFP4 W4A4 checkpoint with Muse Glimmer's dedicated reasoning and tool
-parsers, plus its DFlash speculative decoder.
+This launcher follows the [vLLM Muse Glimmer 1.5 recipe for DGX
+Spark](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B?variant=nvfp4&hardware=dgx_spark_gb10).
+It serves Meta's NVFP4 checkpoint
+([`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4))
+with Muse Glimmer's dedicated reasoning and tool parsers, plus its DFlash-2
+speculative decoder
+([`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)).
+
+Upgrading from the Muse Glimmer 1.0 launcher: stop and remove the old
+`muse_glimmer_30b` container first — 1.5 runs under a new container name
+(`muse_glimmer_15_30b`) and pulls a new base image and checkpoints on first
+start. The Hugging Face cache otherwise survives unchanged.
 
 ## Quick start
 
@@ -20,9 +29,9 @@ cd ~/muse_glimmer
 The existing `start.sh` and `stop.sh` wrappers remain available for backward
 compatibility.
 
-A normal start reuses the tested local runtime image. This prevents a mutable
+A normal start reuses the local runtime image snapshot. This prevents a mutable
 upstream image tag from breaking an otherwise working restart. To deliberately
-pull the current base image and rebuild the compatibility layer:
+pull the current base image and re-snapshot it:
 
 ```bash
 REBUILD_IMAGE=1 ./muse_glimmer.sh start
@@ -63,7 +72,7 @@ http://10.0.4.26:8000/v1
 The served model name is:
 
 ```text
-muse-glimmer-30b
+muse-glimmer-1.5-30b
 ```
 
 The LAN address may change if the DGX Spark receives a different address from
@@ -115,21 +124,23 @@ fi
 Published request sampling is `temperature=1.0`, `top_p=0.95`, and `top_k=64`.
 Do not use greedy decoding for this reasoning model.
 
+Reasoning depth is set per request with `reasoning_effort` (`low`, `medium`,
+`high`, or `xhigh`; the default is `xhigh`). Use a low value for short tasks
+like this one — it replaces the 1.0-style system message
+`Reasoning strength: low`.
+
 ```bash
 curl -sS "$MUSE_API_BASE/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "muse-glimmer-30b",
+    "model": "muse-glimmer-1.5-30b",
     "messages": [
-      {
-        "role": "system",
-        "content": "Reasoning strength: low"
-      },
       {
         "role": "user",
         "content": "Reply with exactly: READY"
       }
     ],
+    "reasoning_effort": "low",
     "max_tokens": 128,
     "temperature": 1.0,
     "top_p": 0.95,
@@ -149,7 +160,7 @@ READY
 curl -sS "$MUSE_API_BASE/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "muse-glimmer-30b",
+    "model": "muse-glimmer-1.5-30b",
     "messages": [
       {
         "role": "user",
@@ -172,11 +183,11 @@ prompt contains quotes or multiple lines.
 PROMPT='Explain in three sentences why speculative decoding can improve generation speed.'
 
 jq -n --arg prompt "$PROMPT" '{
-  model: "muse-glimmer-30b",
+  model: "muse-glimmer-1.5-30b",
   messages: [
-    {role: "system", content: "Reasoning strength: low"},
     {role: "user", content: $prompt}
   ],
+  reasoning_effort: "low",
   max_tokens: 512,
   temperature: 1.0,
   top_p: 0.95,
@@ -197,7 +208,7 @@ curl -N -sS "$MUSE_API_BASE/chat/completions" \
   -H 'Content-Type: application/json' \
   -H 'Accept: text/event-stream' \
   -d '{
-    "model": "muse-glimmer-30b",
+    "model": "muse-glimmer-1.5-30b",
     "messages": [
       {
         "role": "user",
@@ -220,7 +231,7 @@ The raw output contains `data:` event lines and ends with `data: [DONE]`.
 curl -sS "$MUSE_API_BASE/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "muse-glimmer-30b",
+    "model": "muse-glimmer-1.5-30b",
     "messages": [
       {
         "role": "user",
@@ -248,7 +259,7 @@ follow-up message.
 curl -sS "$MUSE_API_BASE/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "muse-glimmer-30b",
+    "model": "muse-glimmer-1.5-30b",
     "messages": [
       {
         "role": "user",
@@ -287,8 +298,7 @@ curl -sS "$MUSE_API_BASE/chat/completions" \
 Keep these files together in `~/muse_glimmer`:
 
 - `muse_glimmer.sh` — primary `start|stop|status|logs` lifecycle command
-- `Dockerfile` — builds the local compatibility runtime
-- `patch_vllm_muse_dflash.py` — version-aware Muse/DFlash compatibility patch
+- `Dockerfile` — snapshots the upstream `muse-glimmer-15` image under a local tag
 - `README.md` — operating instructions
 - `start.sh` and `stop.sh` — optional backward-compatible wrappers
 
@@ -298,19 +308,32 @@ the Docker-managed runtime cache, so `stop` does not delete them.
 
 ## Runtime defaults
 
-- Base image: `vllm/vllm-openai:muse-glimmer` (vLLM 0.27 development image)
-- Runtime image: `muse-glimmer-vllm:official-dflash-fix`
-- Target checkpoint: `Inferact/Muse-Glimmer-30B-NVFP4-W4A4`
-- Drafter checkpoint: `meta-models/Muse-Glimmer-30B-assistant`
-- Speculation method: DFlash
+- Base image: `vllm/vllm-openai:muse-glimmer-15` (vLLM 0.36 nightly line, CUDA 13.0)
+- Runtime image: `muse-glimmer-15-vllm:official` (local snapshot of the base image)
+- Target checkpoint: `meta-models/Muse-Glimmer-1.5-30B-NVFP4`
+- Drafter checkpoint: `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
+- Speculation method: DFlash-2 (`dflash` in vLLM)
 - Speculative tokens: exactly `15`
-- Maximum context: `131072` tokens
+- Maximum context: `1048576` tokens (native; only the 13 full-attention layers
+  grow the KV cache across the full window)
 - Tensor parallelism: `1` because the DGX Spark has one GB10 GPU
+- GPU memory utilization: `0.60`, max sequences `1` — deliberately below the
+  recipe's `0.7` / `64` for single-user DGX Spark stability; raise them if you
+  want the recipe's concurrency headroom
 
-To reduce the context and KV-cache footprint:
+The recipe lets vLLM fit the context to the memory left after the weights
+(`--max-model-len auto`). To use that, or to reduce the context and KV-cache
+footprint:
 
 ```bash
+MAX_MODEL_LEN=auto ./muse_glimmer.sh start
 MAX_MODEL_LEN=32768 ./muse_glimmer.sh start
+```
+
+For long or high-resolution videos, lift vLLM's per-request media decode cap:
+
+```bash
+VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=0 ./muse_glimmer.sh start
 ```
 
 ## Troubleshooting
@@ -325,23 +348,24 @@ MAX_IMAGES=1 \
 ./muse_glimmer.sh start
 ```
 
-## Compatibility layer
+## Upstream image (no local patch)
 
-The launcher builds a narrow compatibility layer over the official image; it
-does not replace the official Muse or DFlash implementation. The patch is
-version-aware: it recognizes fixes already present in newer base images and
-only adds missing compatibility behavior.
+The 1.0 launcher patched the 1.0 image locally (`patch_vllm_muse_dflash.py`:
+DFlash registry alias, assistant tensor-name mapping, sliding-window handling
+for the Muse wrapper). Those fixes have since landed upstream, and DFlash-2
+drafters are supported natively, so the patch file was removed for 1.5. The
+`muse-glimmer-15` image carries the remaining 1.5 support from
+[vLLM PR #75696](https://github.com/vllm-project/vllm/pull/75696) — quantized
+embeddings and vision encoder, `use_ij_pos_encoding`, and 1.5 video — without
+which the NVFP4 checkpoint does not load. `Dockerfile` now only snapshots that
+image under a local tag.
 
-The layer:
-
-- preserves the assistant checkpoint's published `sliding_window: 2048`;
-- maps its two residual-adapter tensor names to the names expected by the
-  generic DFlash loader; and
-- supports both older and newer vLLM Muse wrapper and registry layouts.
-
-Normal starts reuse the tested local runtime image. This is important because
-the upstream `muse-glimmer` tag is mutable.
+Normal starts reuse the local runtime image snapshot. This is important because
+the upstream `muse-glimmer-15` tag is mutable; use `REBUILD_IMAGE=1` to refresh
+it deliberately.
 
 ## Reference
 
-- [Official vLLM Muse Glimmer recipe for DGX Spark](https://recipes.vllm.ai/meta-models/Muse-Glimmer-30B?variant=nvfp4&hardware=dgx_spark_gb10)
+- [Official vLLM Muse Glimmer 1.5 recipe for DGX Spark](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B?variant=nvfp4&hardware=dgx_spark_gb10)
+- [Muse Glimmer 1.5 NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
+- [Muse Glimmer 1.5 getting started guide](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md)
